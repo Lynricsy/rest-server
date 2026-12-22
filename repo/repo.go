@@ -410,9 +410,11 @@ func (h *Handler) listBlobsV1(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, f := range subitems {
-				names = append(names, f.Name())
+				if !isTempFile(f.Name()) {
+					names = append(names, f.Name())
+				}
 			}
-		} else {
+		} else if !isTempFile(i.Name()) {
 			names = append(names, i.Name())
 		}
 	}
@@ -431,6 +433,26 @@ func (h *Handler) listBlobsV1(w http.ResponseWriter, r *http.Request) {
 type Blob struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
+}
+
+// blobFromEntry returns the name and size of the file described by entry. The
+// returned bool is false if the file must not be listed: either it is an
+// unfinished upload, or it no longer exists. Directory entries are read before
+// their sizes, so a file can be renamed or removed in between. This must not
+// fail the whole request, as clients interpret the resulting "not found"
+// response as an empty directory.
+func blobFromEntry(entry os.DirEntry) (Blob, bool, error) {
+	if isTempFile(entry.Name()) {
+		return Blob{}, false, nil
+	}
+	fi, err := entry.Info()
+	if errors.Is(err, os.ErrNotExist) {
+		return Blob{}, false, nil
+	}
+	if err != nil {
+		return Blob{}, false, err
+	}
+	return Blob{Name: entry.Name(), Size: fi.Size()}, true, nil
 }
 
 // listBlobsV2 lists all blobs of a given type, together with their sizes, in an arbitrary order.
@@ -469,20 +491,24 @@ func (h *Handler) listBlobsV2(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, f := range subitems {
-				fi, err := f.Info()
+				blob, ok, err := blobFromEntry(f)
 				if err != nil {
 					h.fileAccessError(w, err)
 					return
 				}
-				blobs = append(blobs, Blob{Name: f.Name(), Size: fi.Size()})
+				if ok {
+					blobs = append(blobs, blob)
+				}
 			}
 		} else {
-			fi, err := i.Info()
+			blob, ok, err := blobFromEntry(i)
 			if err != nil {
 				h.fileAccessError(w, err)
 				return
 			}
-			blobs = append(blobs, Blob{Name: i.Name(), Size: fi.Size()})
+			if ok {
+				blobs = append(blobs, blob)
+			}
 		}
 	}
 
@@ -574,7 +600,7 @@ func (h *Handler) saveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpFn := filepath.Join(filepath.Dir(path), objectID+".rest-server-temp")
+	tmpFn := filepath.Join(filepath.Dir(path), objectID+tempFileMarker)
 	tf, err := tempFile(tmpFn, h.opt.fileMode)
 	if os.IsNotExist(err) {
 		// the error is caused by a missing directory, create it and retry
@@ -682,6 +708,15 @@ func (h *Handler) saveBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.sendMetric(objectType, BlobWrite, uint64(written))
+}
+
+// tempFileMarker separates the object ID from the random number in the name of
+// a temporary file, which holds an upload until it is complete.
+const tempFileMarker = ".rest-server-temp"
+
+// isTempFile returns true if name belongs to a temporary file created by saveBlob.
+func isTempFile(name string) bool {
+	return strings.Contains(name, tempFileMarker)
 }
 
 // tempFile implements a custom version of os.CreateTemp which allows modifying the file permissions

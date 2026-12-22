@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -587,4 +588,181 @@ func TestAbortedRequest(t *testing.T) {
 			wantBody("foo\n"),
 		},
 	)
+}
+
+// listNames lists the files at url using the given API version and returns
+// their names.
+func listNames(t testing.TB, mux http.Handler, url, accept string) (int, map[string]bool) {
+	req := newRequest(t, "GET", url, nil)
+	req.Header.Set("Accept", accept)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		return rr.Code, nil
+	}
+
+	names := make(map[string]bool)
+	if accept == "application/vnd.x.restic.rest.v2" {
+		var blobs []struct {
+			Name string `json:"name"`
+			Size int64  `json:"size"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &blobs); err != nil {
+			t.Errorf("invalid list response: %v", err)
+		}
+		for _, b := range blobs {
+			names[b.Name] = true
+		}
+	} else {
+		var list []string
+		if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
+			t.Errorf("invalid list response: %v", err)
+		}
+		for _, name := range list {
+			names[name] = true
+		}
+	}
+	return rr.Code, names
+}
+
+var listAPIVersions = map[string]string{
+	"v1": "application/vnd.x.restic.rest.v1",
+	"v2": "application/vnd.x.restic.rest.v2",
+}
+
+func TestListIgnoresTemporaryFiles(t *testing.T) {
+	mux, data, fileID, tempdir, cleanup := createTestHandler(t, &Server{
+		AppendOnly: true,
+		NoAuth:     true,
+	})
+	defer cleanup()
+
+	checkRequest(t, mux.ServeHTTP,
+		newRequest(t, "POST", "/?create=true", nil),
+		[]wantFunc{wantCode(http.StatusOK)})
+
+	for _, dir := range []string{"data", "index"} {
+		checkRequest(t, mux.ServeHTTP,
+			newRequest(t, "POST", "/"+dir+"/"+fileID, strings.NewReader(data)),
+			[]wantFunc{wantCode(http.StatusOK)})
+	}
+	for _, dir := range []string{filepath.Join("data", fileID[:2]), "index"} {
+		tmp := filepath.Join(tempdir, dir, fileID+".rest-server-temp1234567890")
+		if err := os.WriteFile(tmp, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for version, accept := range listAPIVersions {
+		for _, url := range []string{"/data/", "/index/"} {
+			t.Run(version+url, func(t *testing.T) {
+				code, names := listNames(t, mux, url, accept)
+				if code != http.StatusOK {
+					t.Fatalf("unexpected status %d", code)
+				}
+				if want := map[string]bool{fileID: true}; !reflect.DeepEqual(names, want) {
+					t.Errorf("unexpected files listed: want %v, got %v", want, names)
+				}
+			})
+		}
+	}
+}
+
+func TestListMissingDirectory(t *testing.T) {
+	mux, _, _, _, cleanup := createTestHandler(t, &Server{NoAuth: true})
+	defer cleanup()
+
+	for version, accept := range listAPIVersions {
+		for _, url := range []string{"/data/", "/index/"} {
+			if code, _ := listNames(t, mux, url, accept); code != http.StatusNotFound {
+				t.Errorf("%v %v: want status %d, got %d", version, url, http.StatusNotFound, code)
+			}
+		}
+	}
+}
+
+// TestListDuringUpload checks that listing a directory while files are
+// uploaded to it always succeeds, and that the result contains each file whose
+// upload was completed before the list request started.
+func TestListDuringUpload(t *testing.T) {
+	const uploaders, uploads = 4, 100
+
+	for version, accept := range listAPIVersions {
+		t.Run(version, func(t *testing.T) {
+			mux, _, _, _, cleanup := createTestHandler(t, &Server{
+				AppendOnly: true,
+				NoAuth:     true,
+			})
+			defer cleanup()
+
+			checkRequest(t, mux.ServeHTTP,
+				newRequest(t, "POST", "/?create=true", nil),
+				[]wantFunc{wantCode(http.StatusOK)})
+
+			var mu sync.Mutex
+			var completed []string
+
+			var wg sync.WaitGroup
+			for u := 0; u < uploaders; u++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := 0; i < uploads; i++ {
+						data := fmt.Sprintf("index %d of uploader %d", i, u)
+						hash := sha256.Sum256([]byte(data))
+						id := hex.EncodeToString(hash[:])
+
+						rr := httptest.NewRecorder()
+						mux.ServeHTTP(rr, newRequest(t, "POST", "/index/"+id, strings.NewReader(data)))
+						if rr.Code != http.StatusOK {
+							t.Errorf("upload failed with status %d", rr.Code)
+							return
+						}
+						mu.Lock()
+						completed = append(completed, id)
+						mu.Unlock()
+					}
+				}()
+			}
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+
+			var lists, failed int
+			for running := true; running; {
+				select {
+				case <-done:
+					// list once more to check the final state
+					running = false
+				default:
+				}
+
+				mu.Lock()
+				want := completed[:len(completed):len(completed)]
+				mu.Unlock()
+
+				lists++
+				code, names := listNames(t, mux, "/index/", accept)
+				if code != http.StatusOK {
+					failed++
+					continue
+				}
+				for _, id := range want {
+					if !names[id] {
+						t.Errorf("completely uploaded file %v is not listed", id)
+					}
+				}
+				for name := range names {
+					if len(name) != 64 {
+						t.Errorf("unexpected file listed: %v", name)
+					}
+				}
+			}
+			if failed > 0 {
+				t.Errorf("%d of %d list requests failed", failed, lists)
+			}
+		})
+	}
 }

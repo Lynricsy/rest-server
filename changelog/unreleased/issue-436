@@ -1,0 +1,13 @@
+Bugfix: Do not fail listing files while uploads are in progress
+
+Rest-server stores uploads in temporary files, which are renamed once the
+upload is complete. If this happened while the server was listing the same
+directory, the list request could fail with the status code 404. As restic
+interprets this as an empty directory, a backup running concurrently with
+another one could print `tree ... is not known; the repository could be
+damaged`, upload all data again and exit with an error.
+
+Rest-server now ignores temporary files and files that disappear while listing
+a directory.
+
+https://github.com/restic/rest-server/issues/436
